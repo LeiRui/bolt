@@ -297,7 +297,8 @@ inline void clipTrailingStores(
 
 template <bool kFastPayload, uint64_t kMask>
 FOLLY_ALWAYS_INLINE uint64_t extractVarintPayload(uint64_t word) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || \
+    (defined(__x86_64__) && !defined(__BMI2__))
   if constexpr (kFastPayload) {
     constexpr int kShift = __builtin_ctzll(kMask);
     constexpr uint64_t kPayloadMask = kMask >> kShift;
@@ -1031,7 +1032,8 @@ void IntDecoder<isSigned>::bulkReadRows(
         pos += 8 - maskSize;
         continue;
       }
-#if defined(__aarch64__)
+#if defined(__aarch64__) || \
+    (defined(__x86_64__) && !defined(__BMI2__))
       // Pack the eight byte continuation bits in the same order as extractBits.
       const uint64_t flags = (word >> 7) & 0x0101010101010101ULL;
       const uint64_t controlBits = (flags * 0x0102040810204080ULL) >> 56;
@@ -2434,7 +2436,7 @@ template void IntDecoder<false>::bulkReadRows(
 // versions of these. This is not intended to be compiled in regular
 // builds and exists as documentation only.
 // The generated cases use generic extraction. When regenerating the
-// selected-row cases, preserve the AArch64 extractVarintPayload calls for
+// selected-row cases, preserve the extractVarintPayload calls for
 // two- and three-byte payloads.
 
 std::string codegenVarintMask(int end_byte, int len) {

@@ -1207,7 +1207,8 @@ inline uint64_t extractBits(uint64_t a, uint64_t mask) {
 #else
 template <typename T>
 T extractBits(T a, T mask) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || \
+    (defined(__x86_64__) && !defined(__BMI2__))
   if constexpr (
       std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>) {
     // Move selected bits into the holes below them, preserving their order.
