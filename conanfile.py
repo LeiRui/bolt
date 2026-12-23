@@ -13,12 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
+import json
 import os
 import platform
 import re
+import shlex
+from pathlib import Path
+
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
 from conan.tools import files, scm
+from conan.tools.build import cross_building
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.env import VirtualBuildEnv, VirtualRunEnv
 
@@ -76,6 +82,7 @@ class BoltConan(ConanFile):
     settings = "os", "arch", "compiler", "build_type"
     PB_VERSION = "3.21.4"
     options = {
+        "arm_target": ["default", "native", "sve", "sve256"],
         "shared": [True, False],
         "fPIC": [True, False],
         "python_bind": [True, False],
@@ -106,6 +113,7 @@ class BoltConan(ConanFile):
         "enable_perf": [True, False],
     }
     default_options = {
+        "arm_target": "default",
         "shared": False,
         "fPIC": True,
         "python_bind": False,
@@ -359,10 +367,22 @@ class BoltConan(ConanFile):
         cmake_layout(self, build_folder="_build")
 
     def config_options(self):
-        pass
+        if self.settings.os != "Linux" or str(self.settings.arch) not in (
+            "armv8",
+            "armv9",
+        ):
+            del self.options.arm_target
+
+    def package_id(self):
+        # Different native machines can resolve the same option differently.
+        if self._arm_target_flags:
+            self.info.conf.define("user.bolt:arm_target_flags", self._arm_target_flags)
 
     # Set default options of third parties here
     def configure(self):
+        self._arm_target_flags = None
+        if self.options.get_safe("arm_target"):
+            self._arm_target_flags = self._resolve_arm_target()
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.options[glog].with_unwind = False
         if self.options.shared:
@@ -502,7 +522,10 @@ class BoltConan(ConanFile):
             tc.extra_cflags.append(flags)
 
         if str(self.settings.arch) in ["armv8", "arm", "armv9"]:
-            flags = self._get_arm_cpu_flags()
+            if self._arm_target_flags:
+                tc.cache_variables["CMAKE_EXPORT_COMPILE_COMMANDS"] = True
+            flags = self._arm_target_flags or self._get_arm_cpu_flags()
+            self.output.info(f"Bolt ARM compiler options: {flags}")
             tc.extra_cxxflags.append(flags)
             tc.extra_cflags.append(flags)
 
@@ -704,6 +727,56 @@ class BoltConan(ConanFile):
         else:
             cmake.build()
 
+    def _package_arm_isa(self):
+        """Export the target options from the actual Bolt C++ compile commands."""
+        database = Path(self.build_folder) / "compile_commands.json"
+        source = (Path(self.source_folder) / "bolt").resolve()
+        common = None
+        for unit in json.loads(database.read_text(encoding="utf-8")):
+            path = (Path(unit["directory"]) / unit["file"]).resolve()
+            if source not in path.parents or path.suffix not in {".cc", ".cpp", ".cxx"}:
+                continue
+            argv = iter(unit.get("arguments") or shlex.split(unit["command"]))
+            flags = []
+            for arg in argv:
+                if arg.startswith("@"):
+                    raise ConanInvalidConfiguration(
+                        f"Unexpanded response file in {path}"
+                    )
+                if arg in ("-D", "-U"):
+                    arg += next(argv)
+                if arg.startswith(("-march=", "-mcpu=", "-msve-vector-bits=")) or (
+                    arg.split("=", 1)[0] in ("-DSVE_BITS", "-USVE_BITS")
+                ):
+                    if arg.partition("=")[2].split("+", 1)[0] == "native":
+                        raise ConanInvalidConfiguration(
+                            "Cannot export a host-relative ARM target"
+                        )
+                    flags.append(arg)
+            if not any(f.startswith(("-march=", "-mcpu=")) for f in flags):
+                raise ConanInvalidConfiguration(f"Missing ARM target in {path}")
+            if common is not None and flags != common:
+                raise ConanInvalidConfiguration(
+                    f"Inconsistent ARM target options in {path}"
+                )
+            common = flags
+        if common is None:
+            raise ConanInvalidConfiguration("No Bolt C++ compile commands found")
+        expected = [
+            f
+            for f in self._arm_target_flags.split()
+            if f.startswith(("-m", "-DSVE_BITS="))
+        ]
+        if common != expected:
+            raise ConanInvalidConfiguration(
+                f"Bolt ARM options differ from package identity: {common} vs {expected}"
+            )
+        files.save(
+            self,
+            os.path.join(self.package_folder, "res", "bolt", "arm-isa-v1.json"),
+            json.dumps(common) + "\n",
+        )
+
     def package(self):
         files.copy(
             self,
@@ -727,6 +800,8 @@ class BoltConan(ConanFile):
         cmake = CMake(self)
         cmake.configure()
         cmake.install()
+        if self._arm_target_flags:
+            self._package_arm_isa()
 
     def package_info(self):
         self.cpp_info.set_property("cmake_target_name", "bolt::bolt")
@@ -850,6 +925,62 @@ class BoltConan(ConanFile):
                 "duckdb::duckdb",
             ]
 
+    @staticmethod
+    def _linux_arm_capabilities():
+        # Linux UAPI: auxvec.h, arm64 asm/hwcap.h and linux/prctl.h.
+        at_hwcap, hwcap_sve, hwcap_crc32 = 16, 1 << 22, 1 << 7
+        pr_sve_get_vl, pr_sve_vl_len_mask = 51, 0xFFFF
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.getauxval.restype = ctypes.c_ulong
+        hwcap = libc.getauxval(at_hwcap)
+        if not hwcap:
+            raise ConanInvalidConfiguration("Cannot read AArch64 AT_HWCAP")
+        vl = 0
+        if hwcap & hwcap_sve:
+            result = libc.prctl(pr_sve_get_vl, 0, 0, 0, 0)
+            if result < 0:
+                raise ConanInvalidConfiguration(
+                    "Cannot read the caller's SVE vector length"
+                )
+            vl = result & pr_sve_vl_len_mask
+        return bool(hwcap & hwcap_crc32), vl
+
+    def _resolve_arm_target(self):
+        mode = str(self.options.arm_target)
+        cross = (
+            cross_building(self)
+            or platform.system() != "Linux"
+            or platform.machine().lower() not in ("aarch64", "arm64")
+        )
+        if mode == "default":
+            if not cross:
+                return self._get_arm_cpu_flags()
+            # Never use the build machine's MIDR for a different host.
+            arch = "armv9-a" if str(self.settings.arch) == "armv9" else "armv8.3-a"
+            return f"{self.BOLT_GLOBAL_FLAGS} -march={arch}"
+
+        # Explicit modes describe the deployment target, independent of the builder.
+        arch = "armv8-a"
+        if mode == "native":
+            if cross:
+                raise ConanInvalidConfiguration(
+                    "arm_target=native requires a native Linux AArch64 build"
+                )
+            crc, vl = self._linux_arm_capabilities()
+            if crc:
+                arch += "+crc"
+            if not vl:
+                return f"{self.BOLT_GLOBAL_FLAGS} -march={arch}"
+            mode = "sve256" if vl == 32 else "sve"
+
+        flags = f"{self.BOLT_GLOBAL_FLAGS} -march={arch}+sve"
+        if mode == "sve256":
+            self.output.warning(
+                "Fixed SVE256 requires VL=32 bytes on every execution thread"
+            )
+            flags += " -msve-vector-bits=256 -DSVE_BITS=256"
+        return flags
+
     def _get_arm_cpu_flags(self) -> str:
         """
         Detect specific ARM CPU and return optimal compiler flags.
@@ -907,8 +1038,10 @@ class BoltConan(ConanFile):
 
                     return f"{base_flags} {mcpu_flag}"
                 else:
-                    self.output.info(
-                        f"Unknown ARM CPU (PartNum: 0x{part_num:x}), using fallback"
+                    self.output.warning(
+                        f"Unknown ARM CPU (PartNum: 0x{part_num:x}), using fallback. "
+                        "The armv8 fallback does not enable SVE. For a host-specific "
+                        "build consider -o bolt/*:arm_target=native."
                     )
             except (FileNotFoundError, PermissionError, ValueError) as e:
                 self.output.warning(f"Could not detect ARM CPU via MIDR_EL1: {e}")
